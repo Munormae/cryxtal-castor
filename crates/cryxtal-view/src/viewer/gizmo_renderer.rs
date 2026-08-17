@@ -73,7 +73,12 @@ pub struct GizmoRenderer {
 }
 
 impl GizmoRenderer {
-    pub fn new(adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue) -> Self {
+    pub fn new(
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        sample_count: u32,
+    ) -> Self {
         let initial_size = [1, 1];
         let scene_desc = SceneDescriptor {
             studio: StudioConfig {
@@ -99,7 +104,7 @@ impl GizmoRenderer {
             },
             backend_buffer: BackendBufferConfig {
                 depth_test: true,
-                sample_count: 1,
+                sample_count,
             },
             render_texture: RenderTextureConfig {
                 canvas_size: (initial_size[0], initial_size[1]),
@@ -592,12 +597,21 @@ fn split_glb(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
     if bytes.len() < 20 {
         panic!("gizmo glb data too small");
     }
-    let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let json_len = match bytes.get(12..16).and_then(|slice| slice.try_into().ok()) {
+        Some(chunk) => u32::from_le_bytes(chunk) as usize,
+        None => panic!("gizmo glb json header missing"),
+    };
     let json_start = 20;
     let json_end = json_start + json_len;
     let json_bytes = bytes[json_start..json_end].to_vec();
     let bin_header = json_end;
-    let bin_len = u32::from_le_bytes(bytes[bin_header..bin_header + 4].try_into().unwrap()) as usize;
+    let bin_len = match bytes
+        .get(bin_header..bin_header + 4)
+        .and_then(|slice| slice.try_into().ok())
+    {
+        Some(chunk) => u32::from_le_bytes(chunk) as usize,
+        None => panic!("gizmo glb bin header missing"),
+    };
     let bin_start = bin_header + 8;
     let bin_end = bin_start + bin_len;
     let bin_bytes = bytes[bin_start..bin_end].to_vec();

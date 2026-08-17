@@ -159,6 +159,9 @@ impl CryxtalApp {
         self.tool_mode = ToolMode::CreateRebar;
         self.clear_selection_drag();
         self.pending_rebar_start = None;
+        self.wall_length_input.clear();
+        self.wall_length_editing = false;
+        self.wall_dimension = None;
         self.set_selected(None);
     }
 

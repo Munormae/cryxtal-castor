@@ -144,7 +144,10 @@ impl CryxtalApp {
     pub(super) fn activate_opening_tool(&mut self) {
         self.tool_mode = ToolMode::CreateOpening;
         self.clear_selection_drag();
-        self.pending_wall_start = None;
+        self.pending_wall_points.clear();
+        self.wall_length_input.clear();
+        self.wall_length_editing = false;
+        self.wall_dimension = None;
     }
 
     fn cancel_opening(&mut self) {

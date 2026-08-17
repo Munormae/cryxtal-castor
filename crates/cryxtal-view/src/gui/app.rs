@@ -1,7 +1,8 @@
 use anyhow::Result;
-use cryxtal_bim::{BimCategory, BimElement, ParameterValue};
+use cryxtal_bim::{AxisDirection, AxisGrid2, AxisLine2, BimCategory, BimElement, ParameterValue};
+use cryxtal_geometry::Point2 as GeoPoint2;
 use cryxtal_io::{DEFAULT_TESSELLATION_TOLERANCE, triangulate_solid};
-use cryxtal_topology::Point3;
+use cryxtal_topology::{Point3, Vector3};
 use egui::{self, FontId};
 use egui_wgpu::{RenderState, RendererOptions, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use egui_wgpu::winit::Painter;
@@ -15,9 +16,9 @@ use winit::dpi::LogicalSize;
 use winit::event::{Event, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoop};
 
-use crate::elements::build_wall_between_points;
+use crate::elements::{build_wall_from_points, opening_horizontal_planes};
 use crate::viewer::{
-    Align2 as ViewerAlign2, Color32, Modifiers, OverlayPainter, Point2, Rect, Stroke, Vec2,
+    Align2 as ViewerAlign2, Color32, Modifiers, OverlayPainter, Point2, Rect, Stroke, Vec2, Vec3,
     GizmoMode, GizmoRenderer, ViewMode, ViewerInput, ViewerMesh, ViewerState, TruckRenderer,
 };
 use super::layers::Layer;
@@ -27,6 +28,7 @@ use self::hover_outline::paint_hover_outline;
 use self::opening_params::WallOpeningParams;
 use self::rebar_params::RebarParams;
 use self::rebar_wireframe::tune_rebar_wireframe;
+use self::wall_wireframe::tune_wall_wireframe;
 
 mod hover;
 mod hover_outline;
@@ -35,8 +37,10 @@ mod opening_params;
 mod rebar;
 mod rebar_params;
 mod rebar_wireframe;
+mod wall_wireframe;
 
 const SELECTION_DRAG_THRESHOLD: f32 = 4.0;
+const AXIS_GRID_MARGIN: f64 = 2000.0;
 
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +70,17 @@ struct InputState {
     modifiers: Modifiers,
     key_v_pressed: bool,
     key_v_down: bool,
+}
+
+struct WallDimension {
+    start: Point2,
+    end: Point2,
+    dim_start: Point2,
+    dim_end: Point2,
+    text_pos: Point2,
+    label: String,
+    label_rect: Rect,
+    value: f64,
 }
 
 struct MeshBuildResult {
@@ -228,11 +243,12 @@ struct CryxtalApp {
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    msaa_samples: u32,
     wall_params: WallParams,
     opening_params: WallOpeningParams,
     rebar_params: RebarParams,
     tool_mode: ToolMode,
-    pending_wall_start: Option<Point3>,
+    pending_wall_points: Vec<Point3>,
     pending_rebar_start: Option<Point3>,
     selected: Option<usize>,
     last_selected: Option<usize>,
@@ -264,6 +280,14 @@ struct CryxtalApp {
     view_rows_dirty: bool,
     view_rows: Vec<(String, String)>,
     last_frame: Instant,
+    axis_grid: AxisGrid2,
+    axis_grid_z: f64,
+    axis_add_spacing: f64,
+    axis_grid_segments: Vec<(Point3, Point3)>,
+    axis_grid_revision: u64,
+    wall_length_input: String,
+    wall_length_editing: bool,
+    wall_dimension: Option<WallDimension>,
     selected_name: String,
     show_layer_creator: bool,
     new_layer_name: String,
@@ -277,20 +301,34 @@ struct CryxtalApp {
 
 impl CryxtalApp {
     fn new(adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue) -> Self {
-        let truck_renderer = TruckRenderer::new(adapter.clone(), device.clone(), queue.clone());
+        let msaa_samples = msaa_samples(&adapter);
+        let truck_renderer = TruckRenderer::new(
+            adapter.clone(),
+            device.clone(),
+            queue.clone(),
+            msaa_samples,
+        );
         let layers = vec![Layer {
             name: "Default".to_string(),
             color: Color32::from_rgb(180, 190, 200),
         }];
+        let axis_grid = default_axis_grid();
+        let axis_grid_z = 0.0;
+        let axis_grid_segments = axis_grid_segments(&axis_grid, axis_grid_z);
+        let axis_grid_revision = 1;
+        let mut viewer = ViewerState::default();
+        viewer.set_construction_points(axis_grid_points(&axis_grid, axis_grid_z));
+        viewer.set_construction_lines(axis_grid_lines(&axis_grid, axis_grid_z));
         Self {
             adapter,
             device,
             queue,
+            msaa_samples,
             wall_params: WallParams::default(),
             opening_params: WallOpeningParams::default(),
             rebar_params: RebarParams::default(),
             tool_mode: ToolMode::default(),
-            pending_wall_start: None,
+            pending_wall_points: Vec::new(),
             pending_rebar_start: None,
             selected: None,
             last_selected: None,
@@ -299,7 +337,7 @@ impl CryxtalApp {
             element_meshes: Vec::new(),
             element_polymeshes: Vec::new(),
             model_info: None,
-            viewer: ViewerState::default(),
+            viewer,
             viewer_mesh: None,
             truck_renderer,
             gizmo_renderer: None,
@@ -322,6 +360,14 @@ impl CryxtalApp {
             view_rows_dirty: true,
             view_rows: Vec::new(),
             last_frame: Instant::now(),
+            axis_grid,
+            axis_grid_z,
+            axis_add_spacing: 6000.0,
+            axis_grid_segments,
+            axis_grid_revision,
+            wall_length_input: String::new(),
+            wall_length_editing: false,
+            wall_dimension: None,
             selected_name: String::new(),
             show_layer_creator: false,
             new_layer_name: String::new(),
@@ -490,7 +536,30 @@ impl CryxtalApp {
         ui.label("Name");
         ui.add(egui::TextEdit::singleline(&mut self.wall_params.name));
 
+        ui.label("Segment Length");
+        ui.add(
+            egui::DragValue::new(&mut self.wall_params.segment_length)
+                .range(0.0..=100000.0)
+                .speed(1.0)
+                .fixed_decimals(0),
+        );
+
+        self.axis_grid_panel(ui, false);
+
         ui.label(self.wall_status_text());
+
+        ui.horizontal(|ui| {
+            let can_finish = self.pending_wall_points.len() >= 2;
+            if ui.add_enabled(can_finish, egui::Button::new("Finish Wall")).clicked() {
+                self.finish_wall();
+            }
+            if ui
+                .add_enabled(!self.pending_wall_points.is_empty(), egui::Button::new("Undo Point"))
+                .clicked()
+            {
+                self.pending_wall_points.pop();
+            }
+        });
 
         if ui.button("Cancel Wall").clicked() {
             self.cancel_wall();
@@ -516,6 +585,189 @@ impl CryxtalApp {
                 self.viewer.set_gizmo_mode(GizmoMode::Axis);
             }
         });
+        ui.add_space(10.0);
+        self.axis_grid_panel(ui, true);
+    }
+
+    fn axis_grid_panel(&mut self, ui: &mut egui::Ui, default_open: bool) {
+        egui::CollapsingHeader::new("Axes")
+            .default_open(default_open)
+            .show(ui, |ui| {
+                let mut changed = false;
+
+                let mut origin_x = self.axis_grid.origin.x;
+                let mut origin_y = self.axis_grid.origin.y;
+                ui.horizontal(|ui| {
+                    ui.label("Origin X");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut origin_x)
+                                .range(-1.0e6..=1.0e6)
+                                .speed(1.0)
+                                .fixed_decimals(0),
+                        )
+                        .changed()
+                    {
+                        let dx = origin_x - self.axis_grid.origin.x;
+                        for axis in &mut self.axis_grid.x_axes {
+                            axis.origin.x += dx;
+                        }
+                        for axis in &mut self.axis_grid.y_axes {
+                            axis.origin.x += dx;
+                        }
+                        self.axis_grid.origin.x = origin_x;
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Origin Y");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut origin_y)
+                                .range(-1.0e6..=1.0e6)
+                                .speed(1.0)
+                                .fixed_decimals(0),
+                        )
+                        .changed()
+                    {
+                        let dy = origin_y - self.axis_grid.origin.y;
+                        for axis in &mut self.axis_grid.x_axes {
+                            axis.origin.y += dy;
+                        }
+                        for axis in &mut self.axis_grid.y_axes {
+                            axis.origin.y += dy;
+                        }
+                        self.axis_grid.origin.y = origin_y;
+                        changed = true;
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Grid Z");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.axis_grid_z)
+                                .range(-1.0e6..=1.0e6)
+                                .speed(1.0)
+                                .fixed_decimals(0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Add spacing");
+                    ui.add(
+                        egui::DragValue::new(&mut self.axis_add_spacing)
+                            .range(10.0..=100000.0)
+                            .speed(1.0)
+                            .fixed_decimals(0),
+                    );
+                });
+
+                ui.add_space(6.0);
+                ui.label("X axes (horizontal)");
+                let mut remove_x: Option<usize> = None;
+                for idx in 0..self.axis_grid.x_axes.len() {
+                    let axis = &mut self.axis_grid.x_axes[idx];
+                    ui.horizontal(|ui| {
+                        ui.label("Label");
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut axis.label).desired_width(48.0))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        let mut offset = axis.origin.y - self.axis_grid.origin.y;
+                        ui.label("Y");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut offset)
+                                    .range(-1.0e6..=1.0e6)
+                                    .speed(1.0)
+                                    .fixed_decimals(0),
+                            )
+                            .changed()
+                        {
+                            axis.origin.x = self.axis_grid.origin.x;
+                            axis.origin.y = self.axis_grid.origin.y + offset;
+                            axis.direction = cryxtal_geometry::Vector2::new(1.0, 0.0);
+                            axis.direction_kind = AxisDirection::X;
+                            changed = true;
+                        }
+                        if ui.button("Remove").clicked() {
+                            remove_x = Some(idx);
+                        }
+                    });
+                }
+                if let Some(idx) = remove_x {
+                    self.axis_grid.x_axes.remove(idx);
+                    changed = true;
+                }
+                if ui.button("Add X axis").clicked() {
+                    let offset = next_axis_offset_x(&self.axis_grid, self.axis_add_spacing);
+                    let label = next_numeric_label(&self.axis_grid.x_axes);
+                    self.axis_grid
+                        .x_axes
+                        .push(AxisLine2::orthogonal_x(label, self.axis_grid.origin, offset));
+                    changed = true;
+                }
+
+                ui.add_space(6.0);
+                ui.label("Y axes (vertical)");
+                let mut remove_y: Option<usize> = None;
+                for idx in 0..self.axis_grid.y_axes.len() {
+                    let axis = &mut self.axis_grid.y_axes[idx];
+                    ui.horizontal(|ui| {
+                        ui.label("Label");
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut axis.label).desired_width(48.0))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        let mut offset = axis.origin.x - self.axis_grid.origin.x;
+                        ui.label("X");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut offset)
+                                    .range(-1.0e6..=1.0e6)
+                                    .speed(1.0)
+                                    .fixed_decimals(0),
+                            )
+                            .changed()
+                        {
+                            axis.origin.x = self.axis_grid.origin.x + offset;
+                            axis.origin.y = self.axis_grid.origin.y;
+                            axis.direction = cryxtal_geometry::Vector2::new(0.0, 1.0);
+                            axis.direction_kind = AxisDirection::Y;
+                            changed = true;
+                        }
+                        if ui.button("Remove").clicked() {
+                            remove_y = Some(idx);
+                        }
+                    });
+                }
+                if let Some(idx) = remove_y {
+                    self.axis_grid.y_axes.remove(idx);
+                    changed = true;
+                }
+                if ui.button("Add Y axis").clicked() {
+                    let offset = next_axis_offset_y(&self.axis_grid, self.axis_add_spacing);
+                    let label = next_alpha_label(&self.axis_grid.y_axes);
+                    self.axis_grid
+                        .y_axes
+                        .push(AxisLine2::orthogonal_y(label, self.axis_grid.origin, offset));
+                    changed = true;
+                }
+
+                if changed {
+                    self.sort_axis_grid();
+                    self.update_axis_construction();
+                }
+            });
     }
 
     fn draw_viewport(
@@ -583,6 +835,7 @@ impl CryxtalApp {
             self.tool_mode,
             ToolMode::CreateWall | ToolMode::CreateOpening | ToolMode::CreateRebar
         ) || self.viewer.is_pivot_pick_active(self.input.key_v_down);
+        self.draw_axis_grid(&mut overlay, viewport_rect);
         self.viewer.paint_overlay(
             &mut overlay,
             viewport_rect,
@@ -593,6 +846,7 @@ impl CryxtalApp {
             self.input.pointer_pos,
             self.viewer.gizmo_mode() == GizmoMode::Axis,
         );
+        self.draw_wall_dimension(&mut overlay);
         let element_visibility = self.element_visibility();
         paint_hover_outline(
             &self.viewer,
@@ -640,9 +894,12 @@ impl CryxtalApp {
         let input = self.build_input(rect, hovered);
         let consumed = self.viewer.handle_input(&input, &self.element_meshes);
         self.update_hovered(rect, hovered);
+        self.wall_dimension = self.compute_wall_dimension(rect);
 
         if !consumed && input.primary_clicked && !input.modifiers.ctrl {
-            if let Some(pos) = input.pointer_pos {
+            if self.try_begin_wall_length_edit(input.pointer_pos) {
+                self.input.primary_clicked = false;
+            } else if let Some(pos) = input.pointer_pos {
                 self.handle_viewport_click(pos, rect);
             }
         }
@@ -652,12 +909,16 @@ impl CryxtalApp {
         let element_visibility = self.element_visibility();
         let element_wireframe = self.element_wireframe();
         let element_skeleton_solid = self.element_skeleton_solid();
-        let bounds = self.viewer_mesh.as_ref().and_then(|mesh| mesh.bounds);
+        let mesh_bounds = self.viewer_mesh.as_ref().and_then(|mesh| mesh.bounds);
+        let axis_bounds = axis_grid_bounds(&self.axis_grid_segments);
+        let bounds = merge_bounds_vec3(mesh_bounds, axis_bounds);
         let rendered = self.truck_renderer.render(
             rect,
             pixels_per_point,
             &self.viewer,
             bounds,
+            &self.axis_grid_segments,
+            self.axis_grid_revision,
             &self.element_meshes,
             &self.element_polymeshes,
             self.mesh_revision,
@@ -734,6 +995,8 @@ impl CryxtalApp {
             self.input.scroll_delta += scroll.y;
         }
 
+        let escape_consumed = self.handle_wall_length_input(ctx, focused, hovered);
+
         if hovered
             && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary))
         {
@@ -777,10 +1040,15 @@ impl CryxtalApp {
         }
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if escape_consumed {
+                return;
+            }
             self.tool_mode = ToolMode::Select;
             self.clear_selection_drag();
-            self.pending_wall_start = None;
+            self.pending_wall_points.clear();
             self.pending_rebar_start = None;
+            self.wall_length_input.clear();
+            self.wall_length_editing = false;
             self.viewer.cancel_interaction();
         }
 
@@ -911,10 +1179,11 @@ impl CryxtalApp {
         let adapter = self.adapter.clone();
         let device = self.device.clone();
         let queue = self.queue.clone();
+        let msaa_samples = self.msaa_samples;
         self.gizmo_init_started = true;
         self.gizmo_init_rx = Some(rx);
         thread::spawn(move || {
-            let renderer = GizmoRenderer::new(adapter, device, queue);
+            let renderer = GizmoRenderer::new(adapter, device, queue, msaa_samples);
             let _ = tx.send(renderer);
         });
     }
@@ -929,14 +1198,20 @@ impl CryxtalApp {
     fn activate_wall_tool(&mut self) {
         self.tool_mode = ToolMode::CreateWall;
         self.clear_selection_drag();
-        self.pending_wall_start = None;
+        self.pending_wall_points.clear();
+        self.wall_length_input.clear();
+        self.wall_length_editing = false;
+        self.wall_dimension = None;
         self.set_selected(None);
     }
 
     fn cancel_wall(&mut self) {
         self.tool_mode = ToolMode::Select;
         self.clear_selection_drag();
-        self.pending_wall_start = None;
+        self.pending_wall_points.clear();
+        self.wall_length_input.clear();
+        self.wall_length_editing = false;
+        self.wall_dimension = None;
         self.viewer.cancel_interaction();
     }
 
@@ -945,8 +1220,11 @@ impl CryxtalApp {
         self.rebuild_scene();
         self.set_selected(None);
         self.clear_selection_drag();
-        self.pending_wall_start = None;
+        self.pending_wall_points.clear();
         self.pending_rebar_start = None;
+        self.wall_length_input.clear();
+        self.wall_length_editing = false;
+        self.wall_dimension = None;
         self.push_log("Model cleared".to_string());
     }
 
@@ -1019,25 +1297,14 @@ impl CryxtalApp {
             ToolMode::CreateWall => {
                 if let Some(point) = self.viewer.pick_point(pos, rect, &self.element_meshes, true) {
                     let point = Point3::new(point.x, point.y, point.z);
-                    let name = self.wall_params.name.clone();
-
-                    if let Some(start) = self.pending_wall_start {
-                        match build_wall_between_points(
-                            start,
-                            point,
-                            self.wall_params.thickness,
-                            self.wall_params.height,
-                            Some(&name),
-                        ) {
-                            Ok(element) => {
-                                self.pending_wall_start = None;
-                                self.add_elements(vec![element], "Wall added", false);
-                            }
-                            Err(err) => self.push_log(format!("Wall build failed: {err}")),
-                        }
-                    } else {
-                        self.pending_wall_start = Some(point);
-                        self.push_log("Wall start set".to_string());
+                    let point = self.apply_wall_length_override(point);
+                    self.pending_wall_points.push(point);
+                    self.push_log(format!(
+                        "Wall point added ({})",
+                        self.pending_wall_points.len()
+                    ));
+                    if self.input.double_clicked {
+                        self.finish_wall();
                     }
                 }
             }
@@ -1048,6 +1315,356 @@ impl CryxtalApp {
                 self.handle_rebar_click(pos, rect);
             }
         }
+    }
+
+    fn apply_wall_length_override(&self, point: Point3) -> Point3 {
+        let length = self.wall_params.segment_length;
+        if length <= 0.0 {
+            return point;
+        }
+        let Some(last) = self.pending_wall_points.last() else {
+            return point;
+        };
+        let dx = point.x - last.x;
+        let dy = point.y - last.y;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist <= 1.0e-6 {
+            return point;
+        }
+        let scale = length / dist;
+        Point3::new(last.x + dx * scale, last.y + dy * scale, last.z)
+    }
+
+    fn handle_wall_length_input(
+        &mut self,
+        ctx: &egui::Context,
+        focused: bool,
+        hovered: bool,
+    ) -> bool {
+        if self.tool_mode != ToolMode::CreateWall {
+            self.wall_length_input.clear();
+            self.wall_length_editing = false;
+            return false;
+        }
+        if !focused || !hovered {
+            return false;
+        }
+
+        let mut commit = false;
+        let mut cancel = false;
+        let mut backspace = false;
+        let mut saw_text = false;
+        let mut consumed_escape = false;
+
+        ctx.input(|i| {
+            if i.modifiers.ctrl {
+                return;
+            }
+            for event in &i.events {
+                match event {
+                    egui::Event::Text(text) => {
+                        for ch in text.chars() {
+                            if is_length_char(ch) {
+                                self.wall_length_input.push(ch);
+                                saw_text = true;
+                            }
+                        }
+                    }
+                    egui::Event::Key { key, pressed, .. } if *pressed => match key {
+                        egui::Key::Enter => commit = true,
+                        egui::Key::Backspace => backspace = true,
+                        egui::Key::Escape => {
+                            cancel = true;
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        });
+
+        if saw_text {
+            self.wall_length_editing = true;
+        }
+
+        if backspace {
+            if self.wall_length_editing {
+                if self.wall_length_input.is_empty() {
+                    self.wall_params.segment_length = 0.0;
+                } else {
+                    self.wall_length_input.pop();
+                }
+            }
+        }
+
+        if commit {
+            let value = self.wall_length_input.trim().parse::<f64>().ok();
+            if let Some(value) = value {
+                if value > 0.0 {
+                    self.wall_params.segment_length = value;
+                } else {
+                    self.wall_params.segment_length = 0.0;
+                }
+            }
+            self.wall_length_input.clear();
+            self.wall_length_editing = false;
+        }
+
+        if cancel {
+            consumed_escape = self.wall_length_editing || !self.wall_length_input.is_empty();
+            self.wall_length_input.clear();
+            self.wall_length_editing = false;
+        }
+        consumed_escape
+    }
+
+    fn try_begin_wall_length_edit(&mut self, click: Option<Point2>) -> bool {
+        if self.tool_mode != ToolMode::CreateWall {
+            return false;
+        }
+        let Some(pos) = click else {
+            return false;
+        };
+        let Some(dim) = &self.wall_dimension else {
+            return false;
+        };
+        if !dim.label_rect.contains(pos) {
+            return false;
+        }
+        self.wall_length_editing = true;
+        self.wall_length_input = format!("{:.0}", dim.value);
+        true
+    }
+
+    fn compute_wall_dimension(&self, rect: Rect) -> Option<WallDimension> {
+        if self.tool_mode != ToolMode::CreateWall {
+            return None;
+        }
+        let Some(last) = self.pending_wall_points.last().copied() else {
+            return None;
+        };
+        let Some(pointer) = self.input.pointer_pos else {
+            return None;
+        };
+        if !rect.contains(pointer) {
+            return None;
+        }
+        let world = self
+            .viewer
+            .pick_point(pointer, rect, &self.element_meshes, true)?;
+        let point = Point3::new(world.x, world.y, world.z);
+        let point = self.apply_wall_length_override(point);
+        let dx = point.x - last.x;
+        let dy = point.y - last.y;
+        let dz = point.z - last.z;
+        let value = (dx * dx + dy * dy + dz * dz).sqrt();
+        if value <= 1.0e-6 {
+            return None;
+        }
+
+        let start = self.viewer.project_point3(last, rect)?;
+        let end = self.viewer.project_point3(point, rect)?;
+        let screen_dir = end - start;
+        let screen_len = screen_dir.length();
+        if screen_len <= 1.0 {
+            return None;
+        }
+        let inv_len = 1.0 / screen_len;
+        let dir = Vec2::new(screen_dir.x * inv_len, screen_dir.y * inv_len);
+        let perp = Vec2::new(-dir.y, dir.x);
+        let offset = 16.0;
+        let dim_start = start + perp * offset;
+        let dim_end = end + perp * offset;
+        let mid = Point2::new((dim_start.x + dim_end.x) * 0.5, (dim_start.y + dim_end.y) * 0.5);
+        let text_pos = mid + perp * 12.0;
+        let label = self.wall_dimension_label(value);
+        let text_size = 12.0;
+        let width = (label.chars().count() as f32) * text_size * 0.6 + 10.0;
+        let height = text_size + 6.0;
+        let label_rect = Rect::from_center_size(text_pos, Vec2::new(width, height));
+
+        Some(WallDimension {
+            start,
+            end,
+            dim_start,
+            dim_end,
+            text_pos,
+            label,
+            label_rect,
+            value,
+        })
+    }
+
+    fn wall_dimension_label(&self, value: f64) -> String {
+        if self.wall_length_editing && !self.wall_length_input.is_empty() {
+            return self.wall_length_input.clone();
+        }
+        format!("{:.0}", value)
+    }
+
+    fn draw_wall_dimension(&self, painter: &mut impl OverlayPainter) {
+        let Some(dim) = &self.wall_dimension else {
+            return;
+        };
+        let line_color = Color32::from_rgb(235, 210, 150);
+        let shadow = Color32::from_rgba_unmultiplied(18, 18, 20, 180);
+        let ext_color = Color32::from_rgba_unmultiplied(180, 190, 205, 160);
+        let line = Stroke::new(1.6, line_color);
+        let ext = Stroke::new(1.2, ext_color);
+
+        painter.line_segment(dim.start, dim.dim_start, ext);
+        painter.line_segment(dim.end, dim.dim_end, ext);
+        painter.line_segment(dim.dim_start, dim.dim_end, line);
+
+        draw_arrowhead(painter, dim.dim_end, dim.dim_start, line_color);
+        draw_arrowhead(painter, dim.dim_start, dim.dim_end, line_color);
+
+        painter.rect_filled(dim.label_rect, 3.0, shadow);
+        let border = if self.wall_length_editing {
+            Stroke::new(1.4, Color32::from_rgb(255, 230, 180))
+        } else {
+            Stroke::new(1.0, line_color)
+        };
+        painter.rect_stroke(dim.label_rect, 3.0, border);
+        painter.text(
+            dim.label_rect.center(),
+            ViewerAlign2::CenterCenter,
+            dim.label.clone(),
+            12.0,
+            line_color,
+        );
+    }
+
+    fn finish_wall(&mut self) {
+        if self.pending_wall_points.len() < 2 {
+            self.push_log("Wall needs at least 2 points".to_string());
+            return;
+        }
+        let name = self.wall_params.name.clone();
+        match build_wall_from_points(
+            &self.pending_wall_points,
+            self.wall_params.thickness,
+            self.wall_params.height,
+            Some(&name),
+        ) {
+            Ok(element) => {
+                self.pending_wall_points.clear();
+                self.wall_length_input.clear();
+                self.wall_length_editing = false;
+                self.wall_dimension = None;
+                self.add_elements(vec![element], "Wall added", false);
+            }
+            Err(err) => self.push_log(format!("Wall build failed: {err}")),
+        }
+    }
+
+    fn draw_axis_grid(&self, painter: &mut impl OverlayPainter, viewport: Rect) {
+        let Some((_min, max)) = self.axis_grid.bounds() else {
+            return;
+        };
+        let max_x = max.x + AXIS_GRID_MARGIN;
+        let max_y = max.y + AXIS_GRID_MARGIN;
+        let label_color = Color32::from_rgba_unmultiplied(210, 220, 235, 200);
+        let label_offset = Vec2::new(6.0, -14.0);
+        let visibility = self.element_visibility();
+
+        for axis in &self.axis_grid.x_axes {
+            let y = axis.origin.y;
+            let label_pos = Point3::new(max_x, y, self.axis_grid_z);
+            if let Some(pos) = self.viewer.project_point3(label_pos, viewport) {
+                let screen_pos = pos + label_offset;
+                if self.is_screen_occluded(screen_pos, viewport, self.axis_grid_z, &visibility) {
+                    continue;
+                }
+                painter.text(
+                    screen_pos,
+                    ViewerAlign2::LeftTop,
+                    axis.label.clone(),
+                    12.0,
+                    label_color,
+                );
+            }
+        }
+
+        for axis in &self.axis_grid.y_axes {
+            let x = axis.origin.x;
+            let label_pos = Point3::new(x, max_y, self.axis_grid_z);
+            if let Some(pos) = self.viewer.project_point3(label_pos, viewport) {
+                let screen_pos = pos + label_offset;
+                if self.is_screen_occluded(screen_pos, viewport, self.axis_grid_z, &visibility) {
+                    continue;
+                }
+                painter.text(
+                    screen_pos,
+                    ViewerAlign2::LeftTop,
+                    axis.label.clone(),
+                    12.0,
+                    label_color,
+                );
+            }
+        }
+
+        let marker_fill = Color32::from_rgba_unmultiplied(235, 210, 150, 120);
+        let marker_stroke = Stroke::new(1.4, Color32::from_rgb(235, 210, 150));
+        let marker_size = 5.0;
+        for hit in self.axis_grid.intersections() {
+            let point = Point3::new(hit.point.x, hit.point.y, self.axis_grid_z);
+            let Some(screen) = self.viewer.project_point3(point, viewport) else {
+                continue;
+            };
+            if self.is_screen_occluded(screen, viewport, self.axis_grid_z, &visibility) {
+                continue;
+            }
+            painter.circle_filled(screen, marker_size, marker_fill);
+            painter.circle_stroke(screen, marker_size, marker_stroke);
+            let label = format!("{}{}", hit.y_label, hit.x_label);
+            painter.text(
+                screen + Vec2::new(6.0, -10.0),
+                ViewerAlign2::LeftTop,
+                label,
+                11.0,
+                label_color,
+            );
+        }
+    }
+
+    fn is_screen_occluded(
+        &self,
+        screen: Point2,
+        rect: Rect,
+        plane_z: f64,
+        visibility: &[bool],
+    ) -> bool {
+        if self.element_meshes.is_empty() {
+            return false;
+        }
+        let Some((origin, dir)) = self.viewer.screen_ray_for_point(screen, rect) else {
+            return false;
+        };
+        if dir.z.abs() <= 1.0e-9 {
+            return false;
+        }
+        let t_plane = (plane_z - origin.z) / dir.z;
+        if t_plane <= 0.0 {
+            return false;
+        }
+        let max_t = (t_plane - 1.0e-3).max(0.0);
+
+        for (idx, mesh) in self.element_meshes.iter().enumerate() {
+            let visible = match visibility.get(idx) {
+                Some(value) => *value,
+                None => true,
+            };
+            if !visible {
+                continue;
+            }
+            if let Some((t, _)) = mesh.ray_pick(origin, dir) {
+                if t >= 0.0 && t < max_t {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn apply_box_selection(&mut self, selection: Rect, viewport: Rect) {
@@ -1186,10 +1803,17 @@ impl CryxtalApp {
         if self.tool_mode != ToolMode::CreateWall {
             return String::new();
         }
-        if let Some(start) = self.pending_wall_start {
-            format!("Start: {:.2}, {:.2}, {:.2}", start.x, start.y, start.z)
+        if let Some(last) = self.pending_wall_points.last() {
+            format!(
+                "Points: {} | Last: {:.2}, {:.2}, {:.2} | Double click or Finish to complete. Click dimension to edit.",
+                self.pending_wall_points.len(),
+                last.x,
+                last.y,
+                last.z
+            )
         } else {
-            "Click first point in the 3D view.".to_string()
+            "Click points in the 3D view (snap + distance override). Click dimension to edit."
+                .to_string()
         }
     }
 
@@ -1298,10 +1922,28 @@ impl CryxtalApp {
                 total_vertices += mesh.positions().len();
                 total_faces += mesh.faces().len();
                 bounds = merge_bounds(bounds, mesh_bounds(mesh.positions()));
+
                 let mut viewer_mesh = ViewerMesh::from_mesh(&mesh);
                 if element.category == BimCategory::Rebar {
                     tune_rebar_wireframe(&mut viewer_mesh);
                 }
+                if element.category == BimCategory::Wall {
+                    tune_wall_wireframe(&mut viewer_mesh);
+                    if let Ok(planes) = opening_horizontal_planes(element) {
+                        if !planes.is_empty() {
+                            let min_len = viewer_mesh
+                                .bounds
+                                .map(|(min, max)| {
+                                    let dx = (max.x - min.x).abs();
+                                    let dy = (max.y - min.y).abs();
+                                    dx.max(dy) * 0.5
+                                })
+                                .unwrap_or(0.0);
+                            viewer_mesh.suppress_horizontal_edges_at_z(&planes, 1.0e-3, min_len);
+                        }
+                    }
+                }
+
                 poly_meshes.push(mesh);
                 meshes.push(viewer_mesh);
             }
@@ -1317,10 +1959,29 @@ impl CryxtalApp {
                         let vertices = mesh.positions().len();
                         let faces = mesh.faces().len();
                         let bounds = mesh_bounds(mesh.positions());
+
                         let mut viewer_mesh = ViewerMesh::from_mesh(&mesh);
                         if element.category == BimCategory::Rebar {
                             tune_rebar_wireframe(&mut viewer_mesh);
                         }
+                        if element.category == BimCategory::Wall {
+                            tune_wall_wireframe(&mut viewer_mesh);
+                            if let Ok(planes) = opening_horizontal_planes(&element) {
+                                if !planes.is_empty() {
+                                    let min_len = viewer_mesh
+                                        .bounds
+                                        .map(|(min, max)| {
+                                            let dx = (max.x - min.x).abs();
+                                            let dy = (max.y - min.y).abs();
+                                            dx.max(dy) * 0.5
+                                        })
+                                        .unwrap_or(0.0);
+                                    viewer_mesh
+                                        .suppress_horizontal_edges_at_z(&planes, 1.0e-3, min_len);
+                                }
+                            }
+                        }
+
                         let _ = tx.send(MeshBuildResult {
                             idx,
                             viewer_mesh,
@@ -1404,6 +2065,7 @@ impl CryxtalApp {
 
     }
 
+
     fn selected_layer_combo(&mut self, ui: &mut egui::Ui) {
         let Some(_) = self.selected else {
             let mut placeholder = String::new();
@@ -1484,6 +2146,274 @@ impl CryxtalApp {
         self.selected = selected;
         self.last_selected = None;
     }
+
+    fn update_axis_construction(&mut self) {
+        self.viewer
+            .set_construction_points(axis_grid_points(&self.axis_grid, self.axis_grid_z));
+        self.viewer
+            .set_construction_lines(axis_grid_lines(&self.axis_grid, self.axis_grid_z));
+        self.axis_grid_segments = axis_grid_segments(&self.axis_grid, self.axis_grid_z);
+        self.axis_grid_revision = self.axis_grid_revision.wrapping_add(1);
+    }
+
+    fn sort_axis_grid(&mut self) {
+        self.axis_grid
+            .x_axes
+            .sort_by(|a, b| a.origin.y.partial_cmp(&b.origin.y).unwrap_or(std::cmp::Ordering::Equal));
+        self.axis_grid
+            .y_axes
+            .sort_by(|a, b| a.origin.x.partial_cmp(&b.origin.x).unwrap_or(std::cmp::Ordering::Equal));
+    }
+}
+
+fn default_axis_grid() -> AxisGrid2 {
+    let origin = GeoPoint2::new(0.0, 0.0);
+    let spacing = 6000.0;
+    let x_labels = ["1", "2", "3", "4", "5"];
+    let y_labels = ["A", "B", "C", "D", "E"];
+
+    let mut x_axes = Vec::new();
+    for (idx, label) in x_labels.iter().enumerate() {
+        x_axes.push(AxisLine2::orthogonal_x(*label, origin, spacing * idx as f64));
+    }
+
+    let mut y_axes = Vec::new();
+    for (idx, label) in y_labels.iter().enumerate() {
+        y_axes.push(AxisLine2::orthogonal_y(*label, origin, spacing * idx as f64));
+    }
+
+    AxisGrid2::new(origin, x_axes, y_axes)
+}
+
+fn axis_grid_points(grid: &AxisGrid2, z: f64) -> Vec<Point3> {
+    grid.intersection_points()
+        .into_iter()
+        .map(|point| Point3::new(point.x, point.y, z))
+        .collect()
+}
+
+fn axis_grid_lines(grid: &AxisGrid2, z: f64) -> Vec<(Point3, Vector3)> {
+    let mut lines = Vec::new();
+    for axis in &grid.x_axes {
+        lines.push((
+            Point3::new(axis.origin.x, axis.origin.y, z),
+            Vector3::new(axis.direction.x, axis.direction.y, 0.0),
+        ));
+    }
+    for axis in &grid.y_axes {
+        lines.push((
+            Point3::new(axis.origin.x, axis.origin.y, z),
+            Vector3::new(axis.direction.x, axis.direction.y, 0.0),
+        ));
+    }
+    lines
+}
+
+fn axis_grid_segments(grid: &AxisGrid2, z: f64) -> Vec<(Point3, Point3)> {
+    let Some((min, max)) = grid.bounds() else {
+        return Vec::new();
+    };
+    let min_x = min.x - AXIS_GRID_MARGIN;
+    let max_x = max.x + AXIS_GRID_MARGIN;
+    let min_y = min.y - AXIS_GRID_MARGIN;
+    let max_y = max.y + AXIS_GRID_MARGIN;
+
+    axis_grid_segments_from_bounds(grid, z, min_x, max_x, min_y, max_y)
+}
+
+fn msaa_samples(adapter: &wgpu::Adapter) -> u32 {
+    let features = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba8Unorm);
+    if features.flags.sample_count_supported(4) {
+        4
+    } else {
+        1
+    }
+}
+
+fn axis_grid_segments_from_bounds(
+    grid: &AxisGrid2,
+    z: f64,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+) -> Vec<(Point3, Point3)> {
+    let mut segments = Vec::new();
+    for axis in &grid.x_axes {
+        let y = axis.origin.y;
+        segments.push((
+            Point3::new(min_x, y, z),
+            Point3::new(max_x, y, z),
+        ));
+    }
+    for axis in &grid.y_axes {
+        let x = axis.origin.x;
+        segments.push((
+            Point3::new(x, min_y, z),
+            Point3::new(x, max_y, z),
+        ));
+    }
+    segments
+}
+
+fn axis_grid_bounds(segments: &[(Point3, Point3)]) -> Option<(Vec3, Vec3)> {
+    let mut min = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut max = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for (start, end) in segments {
+        let points = [start, end];
+        for point in points {
+            min.x = min.x.min(point.x);
+            min.y = min.y.min(point.y);
+            min.z = min.z.min(point.z);
+            max.x = max.x.max(point.x);
+            max.y = max.y.max(point.y);
+            max.z = max.z.max(point.z);
+        }
+    }
+    if min.x.is_finite() && min.y.is_finite() && min.z.is_finite() {
+        Some((min, max))
+    } else {
+        None
+    }
+}
+
+fn merge_bounds_vec3(
+    a: Option<(Vec3, Vec3)>,
+    b: Option<(Vec3, Vec3)>,
+) -> Option<(Vec3, Vec3)> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (Some((min_a, max_a)), Some((min_b, max_b))) => Some((
+            Vec3::new(
+                min_a.x.min(min_b.x),
+                min_a.y.min(min_b.y),
+                min_a.z.min(min_b.z),
+            ),
+            Vec3::new(
+                max_a.x.max(max_b.x),
+                max_a.y.max(max_b.y),
+                max_a.z.max(max_b.z),
+            ),
+        )),
+    }
+}
+
+fn next_axis_offset_x(grid: &AxisGrid2, spacing: f64) -> f64 {
+    let mut max_offset: Option<f64> = None;
+    for axis in &grid.x_axes {
+        let offset = axis.origin.y - grid.origin.y;
+        max_offset = Some(match max_offset {
+            Some(value) => value.max(offset),
+            None => offset,
+        });
+    }
+    match max_offset {
+        Some(value) => value + spacing,
+        None => 0.0,
+    }
+}
+
+fn next_axis_offset_y(grid: &AxisGrid2, spacing: f64) -> f64 {
+    let mut max_offset: Option<f64> = None;
+    for axis in &grid.y_axes {
+        let offset = axis.origin.x - grid.origin.x;
+        max_offset = Some(match max_offset {
+            Some(value) => value.max(offset),
+            None => offset,
+        });
+    }
+    match max_offset {
+        Some(value) => value + spacing,
+        None => 0.0,
+    }
+}
+
+fn next_numeric_label(axes: &[AxisLine2]) -> String {
+    let mut max_value = 0usize;
+    for axis in axes {
+        if let Ok(value) = axis.label.trim().parse::<usize>() {
+            max_value = max_value.max(value);
+        }
+    }
+    format!("{}", max_value + 1)
+}
+
+fn next_alpha_label(axes: &[AxisLine2]) -> String {
+    let mut max_value: Option<usize> = None;
+    for axis in axes {
+        if let Some(value) = alpha_label_to_index(axis.label.trim()) {
+            max_value = Some(match max_value {
+                Some(current) => current.max(value),
+                None => value,
+            });
+        }
+    }
+    alpha_label_from_index(max_value.map(|value| value + 1).unwrap_or(0))
+}
+
+fn alpha_label_to_index(label: &str) -> Option<usize> {
+    if label.is_empty() {
+        return None;
+    }
+    let mut value = 0usize;
+    for ch in label.chars() {
+        if !ch.is_ascii_uppercase() {
+            return None;
+        }
+        let digit = (ch as u8 - b'A') as usize + 1;
+        value = value * 26 + digit;
+    }
+    Some(value - 1)
+}
+
+fn alpha_label_from_index(mut index: usize) -> String {
+    let mut chars = Vec::new();
+    loop {
+        let rem = (index % 26) as u8;
+        chars.push((b'A' + rem) as char);
+        if index < 26 {
+            break;
+        }
+        index = index / 26 - 1;
+    }
+    chars.into_iter().rev().collect()
+}
+
+fn is_length_char(ch: char) -> bool {
+    ch.is_ascii_digit() || ch == '.' || ch == '-'
+}
+
+fn draw_arrowhead(painter: &mut impl OverlayPainter, tip: Point2, tail: Point2, color: Color32) {
+    let dir = tail - tip;
+    let len = dir.length();
+    if len <= 0.1 {
+        return;
+    }
+    let inv = 1.0 / len;
+    let forward = Vec2::new(dir.x * inv, dir.y * inv);
+    let perp = Vec2::new(-forward.y, forward.x);
+    let arrow_len = 10.0;
+    let arrow_half = 4.5;
+
+    let base = Point2::new(
+        tip.x + forward.x * arrow_len,
+        tip.y + forward.y * arrow_len,
+    );
+    let left = Point2::new(
+        base.x + perp.x * arrow_half,
+        base.y + perp.y * arrow_half,
+    );
+    let right = Point2::new(
+        base.x - perp.x * arrow_half,
+        base.y - perp.y * arrow_half,
+    );
+
+    painter.polygon(
+        vec![tip, left, right],
+        color,
+        Stroke::new(1.0, color),
+    );
 }
 
 struct EguiOverlayPainter<'a> {

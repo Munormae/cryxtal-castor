@@ -17,4 +17,5 @@ pub use gizmo_renderer::GizmoRenderer;
 pub use state::{GizmoMode, ViewMode, ViewerState};
 pub use truck_renderer::TruckRenderer;
 pub use overlay::{OverlayCollector, OverlayPainter, OverlayShape};
+pub use math::Vec3;
 pub use ui::{Align2, Color32, Point2, Rect, Stroke, Vec2};

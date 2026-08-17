@@ -9,6 +9,7 @@ use truck_rendimpl::{
     CreatorCreator, InstanceCreator, Material, PolygonInstance, PolygonState, WireFrameInstance,
     WireFrameState,
 };
+use cryxtal_topology::Point3 as TopologyPoint3;
 
 use super::math::Vec3;
 use super::ui::{Color32, Rect};
@@ -23,6 +24,8 @@ pub struct TruckRenderer {
     mesh_revision: u64,
     instances: Vec<ElementInstances>,
     axes: AxisInstances,
+    grid_lines: Option<WireFrameInstance>,
+    grid_revision: u64,
     last_view_mode: Option<ViewMode>,
     last_selected: Option<usize>,
     last_hovered: Option<usize>,
@@ -48,7 +51,12 @@ struct AxisInstances {
 }
 
 impl TruckRenderer {
-    pub fn new(adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue) -> Self {
+    pub fn new(
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        sample_count: u32,
+    ) -> Self {
         let initial_size = [1, 1];
         let scene_desc = SceneDescriptor {
             studio: StudioConfig {
@@ -67,7 +75,7 @@ impl TruckRenderer {
             },
             backend_buffer: BackendBufferConfig {
                 depth_test: true,
-                sample_count: 1,
+                sample_count,
             },
             render_texture: RenderTextureConfig {
                 canvas_size: (initial_size[0], initial_size[1]),
@@ -88,6 +96,8 @@ impl TruckRenderer {
             mesh_revision: 0,
             instances: Vec::new(),
             axes,
+            grid_lines: None,
+            grid_revision: u64::MAX,
             last_view_mode: None,
             last_selected: None,
             last_hovered: None,
@@ -104,6 +114,8 @@ impl TruckRenderer {
         scale_factor: f32,
         viewer: &ViewerState,
         bounds: Option<(Vec3, Vec3)>,
+        axis_segments: &[(TopologyPoint3, TopologyPoint3)],
+        axis_revision: u64,
         meshes: &[ViewerMesh],
         poly_meshes: &[PolygonMesh],
         mesh_revision: u64,
@@ -122,6 +134,7 @@ impl TruckRenderer {
 
         self.ensure_target(size);
         self.sync_meshes(mesh_revision, meshes, poly_meshes);
+        self.sync_axis_grid(axis_segments, axis_revision);
         self.update_camera(viewer, bounds, rect);
         self.update_instances(
             view_mode,
@@ -196,7 +209,7 @@ impl TruckRenderer {
         let up = to_vector(viewer.camera_up());
         let matrix = Matrix4::look_at_rh(eye, target, up);
         let matrix = matrix.invert().unwrap_or_else(Matrix4::identity);
-        let (near_clip, far_clip) = clip_planes(viewer.distance(), bounds);
+        let (near_clip, far_clip) = clip_planes(viewer, bounds);
         let screen_size = ortho_screen_size(viewer, rect);
         let camera = Camera {
             matrix,
@@ -411,10 +424,44 @@ impl TruckRenderer {
         for instance in &self.instances {
             self.scene.add_object(&instance.surface);
         }
+        if let Some(grid) = &self.grid_lines {
+            self.scene.add_object(grid);
+        }
         for instance in &self.instances {
             self.scene.add_object(&instance.wire);
         }
         self.axes.add_to_scene(&mut self.scene);
+    }
+
+    fn sync_axis_grid(&mut self, segments: &[(TopologyPoint3, TopologyPoint3)], revision: u64) {
+        if self.grid_revision == revision {
+            return;
+        }
+        self.grid_revision = revision;
+        self.grid_lines = None;
+        if segments.is_empty() {
+            self.rebuild_draw_order();
+            return;
+        }
+
+        let grid_color = Color32::from_rgba_unmultiplied(110, 130, 155, 180);
+        let alpha = (grid_color.a as f32) / 255.0;
+        let state = WireFrameState {
+            matrix: Matrix4::identity(),
+            color: color_to_vec4(grid_color, alpha),
+        };
+        let segments: Vec<(Point3, Point3)> = segments
+            .iter()
+            .map(|(start, end)| {
+                (
+                    Point3::new(start.x, start.y, start.z),
+                    Point3::new(end.x, end.y, end.z),
+                )
+            })
+            .collect();
+        let grid = self.creator.create_instance(&segments, &state);
+        self.grid_lines = Some(grid);
+        self.rebuild_draw_order();
     }
 }
 
@@ -689,15 +736,49 @@ fn pixel_size(rect: Rect, pixels_per_point: f32) -> [u32; 2] {
     [width, height]
 }
 
-fn clip_planes(distance: f64, bounds: Option<(Vec3, Vec3)>) -> (f64, f64) {
-    let near = (distance * 1.0e-4).max(0.01);
-    let far = if let Some((min, max)) = bounds {
-        let size = max - min;
-        let radius = size.max_component().max(1.0) * 0.5;
-        (distance + radius * 4.0).max(near + 1.0)
-    } else {
-        (distance * 50.0).max(near + 1.0)
+fn clip_planes(viewer: &ViewerState, bounds: Option<(Vec3, Vec3)>) -> (f64, f64) {
+    let epsilon = 0.001;
+    let distance = viewer.distance();
+    let fallback_near = (distance * 1.0e-5).max(epsilon);
+    let fallback_far = (distance * 200.0).max(fallback_near + 1.0);
+
+    let Some((min, max)) = bounds else {
+        return (fallback_near, fallback_far);
     };
+
+    let camera = viewer.camera_position();
+    let forward = (viewer.camera_target() - camera).normalized();
+    if forward.length() <= 1.0e-9 {
+        return (fallback_near, fallback_far);
+    }
+
+    let corners = [
+        Vec3::new(min.x, min.y, min.z),
+        Vec3::new(max.x, min.y, min.z),
+        Vec3::new(max.x, max.y, min.z),
+        Vec3::new(min.x, max.y, min.z),
+        Vec3::new(min.x, min.y, max.z),
+        Vec3::new(max.x, min.y, max.z),
+        Vec3::new(max.x, max.y, max.z),
+        Vec3::new(min.x, max.y, max.z),
+    ];
+
+    let mut min_depth = f64::INFINITY;
+    let mut max_depth = f64::NEG_INFINITY;
+    for corner in corners {
+        let depth = (corner - camera).dot(forward);
+        min_depth = min_depth.min(depth);
+        max_depth = max_depth.max(depth);
+    }
+
+    if !min_depth.is_finite() || !max_depth.is_finite() {
+        return (fallback_near, fallback_far);
+    }
+
+    let span = (max_depth - min_depth).abs().max(1.0);
+    let margin = span * 0.15;
+    let near = (min_depth - margin).max(epsilon);
+    let far = (max_depth + margin).max(near + 1.0);
     (near, far)
 }
 

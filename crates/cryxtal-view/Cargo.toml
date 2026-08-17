@@ -10,6 +10,7 @@ clap.workspace = true
 cgmath = { workspace = true, optional = true }
 cryxtal-base = { path = "../cryxtal-base" }
 cryxtal-bim = { path = "../cryxtal-bim" }
+cryxtal-geometry = { path = "../cryxtal-geometry" }
 cryxtal-io = { path = "../cryxtal-io" }
 cryxtal-shapeops = { path = "../cryxtal-shapeops" }
 cryxtal-topology = { path = "../cryxtal-topology" }

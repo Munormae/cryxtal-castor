@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use cryxtal_topology::Solid;
+use cryxtal_topology::{Point3, Solid};
 use std::fs::File;
 use std::path::Path;
 use truck_meshalgo::prelude::*;
@@ -13,6 +13,52 @@ pub fn triangulate_solid(solid: &Solid, tol: f64) -> PolygonMesh {
     mesh.put_together_same_attrs(truck_base::tolerance::TOLERANCE);
     mesh.remove_unused_attrs();
     mesh
+}
+
+/// Извлекает B-Rep рёбра из Solid для wireframe отображения.
+/// Возвращает пары точек (start, end) для каждого ребра.
+pub fn extract_brep_edges(solid: &Solid, tol: f64) -> Vec<(Point3, Point3)> {
+    use std::ops::Bound;
+
+    let mut edges = Vec::new();
+
+    for shell in solid.boundaries() {
+        for face in shell.face_iter() {
+            for wire in face.boundaries() {
+                for edge in wire.edge_iter() {
+                    let curve = edge.oriented_curve();
+                    // Получаем параметрический диапазон кривой
+                    let range = curve.parameter_range();
+                    let start_t = match range.0 {
+                        Bound::Included(t) | Bound::Excluded(t) => t,
+                        Bound::Unbounded => 0.0,
+                    };
+                    let end_t = match range.1 {
+                        Bound::Included(t) | Bound::Excluded(t) => t,
+                        Bound::Unbounded => 1.0,
+                    };
+
+                    // Сэмплируем кривую для получения полилинии
+                    let length = end_t - start_t;
+                    if length <= 0.0 {
+                        continue;
+                    }
+                    let steps = (length / tol).ceil().max(1.0) as usize;
+                    let steps = steps.min(100); // Ограничиваем для производительности
+
+                    for i in 0..steps {
+                        let t0 = start_t + length * (i as f64) / (steps as f64);
+                        let t1 = start_t + length * ((i + 1) as f64) / (steps as f64);
+                        let p0 = curve.subs(t0);
+                        let p1 = curve.subs(t1);
+                        edges.push((p0, p1));
+                    }
+                }
+            }
+        }
+    }
+
+    edges
 }
 
 pub fn export_obj(solid: &Solid, path: impl AsRef<Path>, tol: f64) -> Result<()> {

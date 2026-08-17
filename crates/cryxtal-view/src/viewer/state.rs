@@ -6,7 +6,7 @@ use super::overlay::OverlayPainter;
 use super::pivot::PivotState;
 use super::ui::{Align2, Color32, Point2, Rect, Stroke, Vec2, pos2, vec2};
 use super::viewcube::{ViewBasis, draw as draw_viewcube, pick_target as pick_viewcube_target, view_direction_from_normal};
-use cryxtal_topology::Point3;
+use cryxtal_topology::{Point3, Vector3};
 
 #[derive(Clone, Copy, Debug)]
 struct CameraBasis {
@@ -51,6 +51,8 @@ enum SnapKind {
     Vertex,
     EdgeMidpoint,
     FaceCenter,
+    Construction,
+    AxisLine,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -72,6 +74,12 @@ struct SnapCache {
     hit: Option<SnapHit>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ConstructionLine {
+    origin: Vec3,
+    direction: Vec3,
+}
+
 const GIZMO_DRAG_THRESHOLD: f32 = 2.0;
 const GIZMO_DRAG_SPEED: f64 = 0.015;
 
@@ -84,6 +92,8 @@ pub struct ViewerState {
     fov_deg: f64,
     view_transition: Option<ViewTransition>,
     snap_cache: Option<SnapCache>,
+    construction_points: Vec<Vec3>,
+    construction_lines: Vec<ConstructionLine>,
     gizmo_mode: GizmoMode,
     gizmo_drag_active: bool,
     gizmo_drag_pos: Option<Point2>,
@@ -108,6 +118,8 @@ impl Default for ViewerState {
             fov_deg: 60.0,
             view_transition: None,
             snap_cache: None,
+            construction_points: Vec::new(),
+            construction_lines: Vec::new(),
             gizmo_mode: GizmoMode::Cube,
             gizmo_drag_active: false,
             gizmo_drag_pos: None,
@@ -154,6 +166,26 @@ impl ViewerState {
 
     pub fn invalidate_snap_cache(&mut self) {
         self.snap_cache = None;
+    }
+
+    pub fn set_construction_points(&mut self, points: Vec<Point3>) {
+        self.construction_points = points.into_iter().map(Vec3::from).collect();
+        self.invalidate_snap_cache();
+    }
+
+    pub fn set_construction_lines(&mut self, lines: Vec<(Point3, Vector3)>) {
+        self.construction_lines.clear();
+        for (origin, direction) in lines {
+            let dir = Vec3::new(direction.x, direction.y, direction.z);
+            if dir.length() <= 1.0e-9 {
+                continue;
+            }
+            self.construction_lines.push(ConstructionLine {
+                origin: Vec3::from(origin),
+                direction: dir,
+            });
+        }
+        self.invalidate_snap_cache();
     }
 
     pub fn handle_input(&mut self, input: &ViewerInput, meshes: &[ViewerMesh]) -> bool {
@@ -310,6 +342,36 @@ impl ViewerState {
 
     pub fn project_point3(&self, point: Point3, rect: Rect) -> Option<Point2> {
         self.project_point(Vec3::from(point), rect)
+    }
+
+    pub fn screen_point_on_plane_z(&self, pos: Point2, rect: Rect, plane_z: f64) -> Option<Vec3> {
+        let basis = self.camera_basis();
+        let scale = self.view_scale(rect);
+        let plane_point = Vec3::new(0.0, 0.0, plane_z);
+        let plane_normal = Vec3::new(0.0, 0.0, 1.0);
+        screen_point_on_plane(
+            pos,
+            rect,
+            &basis,
+            scale,
+            self.camera_pos,
+            plane_point,
+            plane_normal,
+        )
+    }
+
+    pub fn screen_ray_for_point(&self, pos: Point2, rect: Rect) -> Option<(Vec3, Vec3)> {
+        if !rect.contains(pos) {
+            return None;
+        }
+        let basis = self.camera_basis();
+        let scale = self.view_scale(rect);
+        let center = rect.center();
+        let dx = (pos.x - center.x) as f64 / scale;
+        let dy = (center.y - pos.y) as f64 / scale;
+        let origin = basis.pos + basis.right * dx + basis.up * dy;
+        let dir = basis.forward.normalized();
+        Some((origin, dir))
     }
 
     pub fn paint_overlay<P: OverlayPainter>(
@@ -753,6 +815,26 @@ impl ViewerState {
             }
         }
 
+        for point in &self.construction_points {
+            if let Some((screen, depth)) = self.project(*point, rect, basis, scale) {
+                consider(SnapKind::Construction, *point, screen, depth);
+            }
+        }
+
+        if !self.construction_lines.is_empty() {
+            if let Some((ray_origin, ray_dir)) = self.screen_ray(pos, rect, basis, scale) {
+                for line in &self.construction_lines {
+                    if let Some(point) =
+                        closest_point_on_line_to_ray(line.origin, line.direction, ray_origin, ray_dir)
+                    {
+                        if let Some((screen, depth)) = self.project(point, rect, basis, scale) {
+                            consider(SnapKind::AxisLine, point, screen, depth);
+                        }
+                    }
+                }
+            }
+        }
+
         best
     }
 
@@ -957,6 +1039,25 @@ impl ViewerState {
                 );
                 painter.polygon(points, fill, stroke);
             }
+            SnapKind::Construction => {
+                painter.circle_stroke(center, size * 0.5, outline);
+                painter.circle_stroke(center, size * 0.35, stroke);
+                painter.line_segment(
+                    center + Vec2::new(-size * 0.3, 0.0),
+                    center + Vec2::new(size * 0.3, 0.0),
+                    stroke,
+                );
+                painter.line_segment(
+                    center + Vec2::new(0.0, -size * 0.3),
+                    center + Vec2::new(0.0, size * 0.3),
+                    stroke,
+                );
+            }
+            SnapKind::AxisLine => {
+                let r = size * 0.4;
+                painter.circle_stroke(center, r, outline);
+                painter.circle_stroke(center, r, stroke);
+            }
         }
     }
 
@@ -1056,6 +1157,8 @@ fn snap_radius(kind: SnapKind) -> f32 {
         SnapKind::Vertex => 7.0,
         SnapKind::EdgeMidpoint => 7.0,
         SnapKind::FaceCenter => 9.0,
+        SnapKind::Construction => 9.0,
+        SnapKind::AxisLine => 8.0,
     }
 }
 
@@ -1068,6 +1171,8 @@ fn snap_priority(kind: SnapKind) -> u8 {
         SnapKind::Vertex => 0,
         SnapKind::EdgeMidpoint => 1,
         SnapKind::FaceCenter => 2,
+        SnapKind::Construction => 0,
+        SnapKind::AxisLine => 1,
     }
 }
 
@@ -1076,6 +1181,8 @@ fn snap_label(kind: SnapKind) -> &'static str {
         SnapKind::Vertex => "Vertex",
         SnapKind::EdgeMidpoint => "Edge midpoint",
         SnapKind::FaceCenter => "Face center",
+        SnapKind::Construction => "Axis",
+        SnapKind::AxisLine => "Axis line",
     }
 }
 
@@ -1100,6 +1207,37 @@ fn project_camera(
     let sx = center.x + (camera.x * scale) as f32;
     let sy = center.y - (camera.y * scale) as f32;
     Some((pos2(sx, sy), camera.z))
+}
+
+fn closest_point_on_line_to_ray(
+    line_origin: Vec3,
+    line_dir: Vec3,
+    ray_origin: Vec3,
+    ray_dir: Vec3,
+) -> Option<Vec3> {
+    let a = ray_dir.dot(ray_dir);
+    let b = ray_dir.dot(line_dir);
+    let c = line_dir.dot(line_dir);
+    if a.abs() <= 1.0e-12 || c.abs() <= 1.0e-12 {
+        return None;
+    }
+    let w0 = ray_origin - line_origin;
+    let d = ray_dir.dot(w0);
+    let e = line_dir.dot(w0);
+    let denom = a * c - b * b;
+
+    let (mut t, mut u) = if denom.abs() > 1.0e-12 {
+        ((b * e - c * d) / denom, (a * e - b * d) / denom)
+    } else {
+        (0.0, -e / c)
+    };
+
+    if t < 0.0 {
+        t = 0.0;
+        u = -e / c;
+    }
+
+    Some(line_origin + line_dir * u)
 }
 
 fn screen_point_on_plane(

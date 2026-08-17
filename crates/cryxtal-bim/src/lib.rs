@@ -3,6 +3,9 @@ use cryxtal_topology::Solid;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod axes;
+pub use axes::{AxisDirection, AxisGrid2, AxisIntersection, AxisLine2};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BimCategory {
     Wall,

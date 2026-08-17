@@ -59,9 +59,13 @@ impl ViewerMesh {
     }
 
     pub fn edges_with_angle_threshold(&self, angle_deg: f64) -> Vec<[usize; 2]> {
+    // 25 deg works for skeleton: keeps sharp edges, drops coplanar seams.
         let cos_threshold = angle_deg.to_radians().cos();
         let mut edges = Vec::new();
         for info in &self.edge_info {
+            if !info.feature {
+                continue;
+            }
             let feature = if info.count == 1 || info.count > 2 {
                 true
             } else {
@@ -72,6 +76,38 @@ impl ViewerMesh {
             }
         }
         edges
+    }
+
+    pub fn suppress_horizontal_edges_at_z(&mut self, planes: &[f64], eps: f64, min_len: f64) {
+        if planes.is_empty() || self.edges.is_empty() {
+            return;
+        }
+        let mut filtered = Vec::with_capacity(self.edges.len());
+        for edge in &self.edges {
+            let Some(a) = self.positions.get(edge[0]) else {
+                continue;
+            };
+            let Some(b) = self.positions.get(edge[1]) else {
+                continue;
+            };
+            if (a.z - b.z).abs() <= eps {
+                let z = (a.z + b.z) * 0.5;
+                if planes.iter().any(|plane| (z - *plane).abs() <= eps) {
+                    if min_len > 0.0 {
+                        let dx = a.x - b.x;
+                        let dy = a.y - b.y;
+                        let len = (dx * dx + dy * dy).sqrt();
+                        if len < min_len {
+                            filtered.push(*edge);
+                            continue;
+                        }
+                    }
+                    continue;
+                }
+            }
+            filtered.push(*edge);
+        }
+        self.edges = filtered;
     }
 
     pub fn ray_pick(&self, origin: Vec3, dir: Vec3) -> Option<(f64, Vec3)> {
@@ -230,8 +266,10 @@ fn build_feature_edges(
     tri_faces: &[[usize; 3]],
 ) -> (Vec<[usize; 2]>, Vec<EdgeInfo>) {
     let mut edge_map: HashMap<(usize, usize), EdgeEntry> = HashMap::new();
-    let cos_threshold = (8.0_f64.to_radians()).cos();
+    // 25 deg works for skeleton: keeps sharp edges, drops coplanar seams.
+    let cos_threshold = (25.0_f64.to_radians()).cos();
     let mesh_center = average_point(positions);
+    let merge_eps = 1.0e-4;
 
     for tri in tri_faces {
         let p0 = positions[tri[0]];
@@ -259,7 +297,8 @@ fn build_feature_edges(
                     }
                     if entry.count == 2 {
                         entry.normal1 = normal;
-                        let dot = entry.normal0.dot(normal);
+                        // Treat opposite-facing normals as coplanar.
+                        let dot = entry.normal0.dot(normal).abs();
                         entry.keep = dot < cos_threshold;
                     } else {
                         entry.keep = true;
@@ -281,9 +320,19 @@ fn build_feature_edges(
     }
 
     let mut edge_info = Vec::new();
-    let mut edges = Vec::new();
+    let mut boundary_keys: Vec<Option<EdgeKey>> = Vec::new();
+    let mut boundary_counts: HashMap<EdgeKey, usize> = HashMap::new();
+
     for ((a, b), entry) in edge_map {
         let feature = entry.count == 1 || entry.keep || entry.count > 2;
+        let key = if entry.count == 1 {
+            let key = edge_key(positions[a], positions[b], merge_eps);
+            let count = boundary_counts.entry(key).or_insert(0);
+            *count += 1;
+            Some(key)
+        } else {
+            None
+        };
         edge_info.push(EdgeInfo {
             a,
             b,
@@ -292,10 +341,23 @@ fn build_feature_edges(
             count: entry.count,
             feature,
         });
-        if feature {
-            edges.push([a, b]);
+        boundary_keys.push(key);
+    }
+
+    let mut edges = Vec::new();
+    for (info, key) in edge_info.iter_mut().zip(boundary_keys.iter()) {
+        if info.feature && info.count == 1 {
+            if let Some(key) = key {
+                if boundary_counts.get(key).copied().unwrap_or(0) > 1 {
+                    info.feature = false;
+                }
+            }
+        }
+        if info.feature {
+            edges.push([info.a, info.b]);
         }
     }
+
     (edges, edge_info)
 }
 
@@ -456,6 +518,8 @@ struct EdgeEntry {
     keep: bool,
 }
 
+type EdgeKey = ((i64, i64, i64), (i64, i64, i64));
+
 #[derive(Clone, Copy, Debug)]
 pub struct EdgeInfo {
     pub a: usize,
@@ -487,6 +551,21 @@ fn average_point(points: &[Vec3]) -> Vec3 {
         sum = sum + *p;
     }
     sum / (points.len() as f64)
+}
+
+fn edge_key(a: Vec3, b: Vec3, eps: f64) -> EdgeKey {
+    let qa = quant_point(a, eps);
+    let qb = quant_point(b, eps);
+    if qa <= qb {
+        (qa, qb)
+    } else {
+        (qb, qa)
+    }
+}
+
+fn quant_point(point: Vec3, eps: f64) -> (i64, i64, i64) {
+    let q = |value: f64| -> i64 { (value / eps).round() as i64 };
+    (q(point.x), q(point.y), q(point.z))
 }
 
 fn orient_triangles_outward(positions: &[Vec3], tri_faces: &mut [[usize; 3]]) {

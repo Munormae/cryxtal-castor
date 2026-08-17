@@ -18,7 +18,3 @@ cryxtal-io = { path = "../cryxtal-io" }
 [[example]]
 name = "export_box_step"
 path = "../../examples/export_box_step.rs"
-
-[[example]]
-name = "plate_with_hole_to_obj"
-path = "../../examples/plate_with_hole_to_obj.rs"

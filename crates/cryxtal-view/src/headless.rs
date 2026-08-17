@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail};
-use cryxtal_io::{DEFAULT_TESSELLATION_TOLERANCE, export_obj, export_step};
+use cryxtal_io::export_step;
 
 use crate::cli::{GenerateCommand, HeadlessCommand};
-use crate::elements::{build_box_element, build_plate_element};
+use crate::elements::build_box_element;
 
 pub fn run_headless(command: HeadlessCommand) -> Result<()> {
     match command {
@@ -13,25 +13,6 @@ pub fn run_headless(command: HeadlessCommand) -> Result<()> {
             let element = build_box_element(width, height, depth, args.name.as_deref())?;
             export_step(element.geometry(), &args.out)?;
             println!("STEP exported: {}", args.out);
-            Ok(())
-        }
-        HeadlessCommand::Generate {
-            command: GenerateCommand::Plate(args),
-        } => {
-            let element = build_plate_element(
-                args.width,
-                args.height,
-                args.thickness,
-                args.hole,
-                args.material.as_deref(),
-                args.name.as_deref(),
-            )?;
-            export_obj(
-                element.geometry(),
-                &args.out,
-                DEFAULT_TESSELLATION_TOLERANCE,
-            )?;
-            println!("OBJ exported: {}", args.out);
             Ok(())
         }
         HeadlessCommand::Triangulate(args) => {

@@ -28,31 +28,12 @@ pub enum HeadlessCommand {
 #[derive(Subcommand)]
 pub enum GenerateCommand {
     Box(BoxArgs),
-    Plate(PlateArgs),
 }
 
 #[derive(Args)]
 pub struct BoxArgs {
     #[arg(long)]
     pub size: String,
-    #[arg(long)]
-    pub out: String,
-    #[arg(long)]
-    pub name: Option<String>,
-}
-
-#[derive(Args)]
-pub struct PlateArgs {
-    #[arg(long)]
-    pub width: f64,
-    #[arg(long)]
-    pub height: f64,
-    #[arg(long)]
-    pub thickness: f64,
-    #[arg(long)]
-    pub hole: f64,
-    #[arg(long)]
-    pub material: Option<String>,
     #[arg(long)]
     pub out: String,
     #[arg(long)]
